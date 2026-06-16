@@ -1,0 +1,9 @@
+[project]
+name = "yc-anydns-proxy"
+version = "0.1.0"
+description = "A lightweight DNS proxy that races queries across multiple Yandex Cloud VPC upstreams simultaneously"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "dnspython>=2.8.0",
+]
