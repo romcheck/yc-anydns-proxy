@@ -3,6 +3,7 @@ import threading
 import time
 import dns.message
 import dns.rdatatype
+import dns.rcode
 from collections import OrderedDict
 
 # -----------------------------
@@ -10,15 +11,18 @@ from collections import OrderedDict
 # -----------------------------
 
 UPSTREAMS = [
-    "10.2.0.2",
-    "10.5.0.2",
-    "10.10.0.2",
+    "10.33.0.2",
+    "10.43.0.2",
     "10.20.0.2",
+    "10.155.1.2",
 ]
 
 LISTEN = ("127.0.0.1", 2053)
 MAX_CACHE_SIZE = 10000  # Maximum number of cache entries
-MAX_TTL_LIMIT = 300     # Upper TTL limit (in seconds) to prevent stale data
+MAX_TTL_LIMIT = 300  # Upper TTL limit (in seconds) to prevent stale data
+
+UPSTREAM_TIMEOUT = 5.0
+RACE_TIMEOUT = 5.5
 
 # -----------------------------
 # THREAD-SAFE LRU CACHE
@@ -26,6 +30,7 @@ MAX_TTL_LIMIT = 300     # Upper TTL limit (in seconds) to prevent stale data
 
 CACHE = OrderedDict()
 cache_lock = threading.Lock()
+
 
 def cache_get(qname, current_tx_id):
     with cache_lock:
@@ -40,7 +45,7 @@ def cache_get(qname, current_tx_id):
 
         # Move to the end of the structure (LRU logic)
         CACHE.move_to_end(qname)
-        
+
         # Replace the original Transaction ID with the current one
         return current_tx_id + raw[2:]
 
@@ -51,7 +56,7 @@ def cache_set(qname, raw, ttl):
             del CACHE[qname]
         elif len(CACHE) >= MAX_CACHE_SIZE:
             CACHE.popitem(last=False)
-            
+
         # Cap the TTL with a reasonable maximum limit
         final_ttl = min(ttl, MAX_TTL_LIMIT)
         CACHE[qname] = (time.time() + final_ttl, raw)
@@ -61,6 +66,7 @@ def cache_set(qname, raw, ttl):
 # DNS HELPERS
 # -----------------------------
 
+
 def get_qname(raw):
     msg = dns.message.from_wire(raw)
     return msg.question[0].name.to_text()
@@ -69,6 +75,7 @@ def get_qname(raw):
 # -----------------------------
 # RACE STATE
 # -----------------------------
+
 
 class RaceState:
     def __init__(self):
@@ -82,12 +89,13 @@ class RaceState:
 # UPSTREAM QUERY
 # -----------------------------
 
+
 def query_upstream(upstream, raw, state: RaceState):
     if state.event.is_set():
         return
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(1.0)
+    sock.settimeout(UPSTREAM_TIMEOUT)
 
     try:
         sock.sendto(raw, (upstream, 53))
@@ -109,7 +117,7 @@ def query_upstream(upstream, raw, state: RaceState):
     try:
         msg = dns.message.from_wire(data)
         rcode = msg.rcode()
-        
+
         # If upstream returned an error (e.g., NXDOMAIN or SERVFAIL)
         if rcode != 0:
             rcode_name = dns.rcode.to_text(rcode)
@@ -123,7 +131,7 @@ def query_upstream(upstream, raw, state: RaceState):
             with state.lock:
                 state.errors[upstream] = "No A-records"
             return
-            
+
         ttl = min(ttls)
     except Exception:
         with state.lock:
@@ -142,6 +150,7 @@ def query_upstream(upstream, raw, state: RaceState):
 # -----------------------------
 # HANDLER
 # -----------------------------
+
 
 def handle_request(data, client_addr, server_sock):
     try:
@@ -166,18 +175,18 @@ def handle_request(data, client_addr, server_sock):
     threads = []
     for upstream in UPSTREAMS:
         t = threading.Thread(
-            target=query_upstream,
-            args=(upstream, data, state),
-            daemon=True
+            target=query_upstream, args=(upstream, data, state), daemon=True
         )
         t.start()
         threads.append(t)
 
     # Wait for the winner or global race timeout
-    state.event.wait(timeout=1.2)
+    state.event.wait(timeout=RACE_TIMEOUT)
+    with state.lock:
+        winner = state.winner
 
-    if state.winner:
-        upstream, resp, ttl = state.winner
+    if winner:
+        upstream, resp, ttl = winner
 
         print(f"[WIN] {qname} -> {upstream} (TTL: {ttl}s)")
 
@@ -188,7 +197,7 @@ def handle_request(data, client_addr, server_sock):
     # Build error log based on responses from upstreams
     with state.lock:
         reasons = ", ".join([f"{ip}: {err}" for ip, err in state.errors.items()])
-    
+
     if not reasons:
         reasons = "All upstreams timed out entirely"
 
@@ -198,6 +207,7 @@ def handle_request(data, client_addr, server_sock):
 # -----------------------------
 # MAIN LOOP
 # -----------------------------
+
 
 def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -209,9 +219,7 @@ def main():
         data, addr = sock.recvfrom(4096)
 
         threading.Thread(
-            target=handle_request,
-            args=(data, addr, sock),
-            daemon=True
+            target=handle_request, args=(data, addr, sock), daemon=True
         ).start()
 
 
